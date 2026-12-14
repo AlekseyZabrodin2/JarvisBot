@@ -1,4 +1,4 @@
-namespace JarvisBot.Engine.Lunch
+﻿namespace JarvisBot.Engine.Lunch
 {
     public sealed class CafeLunchSettings
     {

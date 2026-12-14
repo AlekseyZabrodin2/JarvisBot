@@ -1,4 +1,5 @@
 ﻿using JarvisBot.Core.Interfaces;
+using JarvisBot.Engine.Lunch;
 using JarvisBot.Engine.Monitoring;
 using JarvisBot.Engine.Playwright;
 using Microsoft.Extensions.DependencyInjection;
@@ -10,6 +11,7 @@ namespace JarvisBot.Engine.Extensions
         public static IServiceCollection AddJarvisBotEngine(this IServiceCollection services)
         {
             services.AddSingleton<PlaywrightBrowser>();
+            services.AddSingleton<CafeLunchMenuService>();
 
             services.AddHostedService<PlaywrightBrowserHostedService>();
 
