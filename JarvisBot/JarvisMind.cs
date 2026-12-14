@@ -1,6 +1,7 @@
 ﻿using JarvisBot.Background;
 using JarvisBot.Core.Interfaces;
 using JarvisBot.Engine.Extensions;
+using JarvisBot.Engine.Lunch;
 using JarvisBot.Exchange.AlfaBankInSyncRates;
 using JarvisBot.NotificationService;
 using JarvisBot.SecureService;
@@ -94,6 +95,7 @@ namespace JarvisBot
                     services.Configure<JarvisClientSettings>(configuration.GetSection(nameof(JarvisClientSettings)));
                     services.Configure<EncryptionSettings>(configuration.GetSection(nameof(EncryptionSettings)));
                     services.Configure<GrpcConnectingSettings>(configuration.GetSection(nameof(GrpcConnectingSettings)));
+                    services.Configure<CafeLunchSettings>(configuration.GetSection(CafeLunchSettings.SectionName));
 
                     if (string.IsNullOrWhiteSpace(connectionString))
                     {
