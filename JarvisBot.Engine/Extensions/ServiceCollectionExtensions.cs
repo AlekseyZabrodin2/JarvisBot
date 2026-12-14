@@ -14,6 +14,7 @@ namespace JarvisBot.Engine.Extensions
             services.AddSingleton<CafeLunchMenuService>();
 
             services.AddHostedService<PlaywrightBrowserHostedService>();
+            services.AddHostedService<LunchMenuBackgroundService>();
 
             services.AddScoped<IPageMonitor, PlaywrightPageMonitor>();
             services.AddScoped<MonitoringTaskRunner>();

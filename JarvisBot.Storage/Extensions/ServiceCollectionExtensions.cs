@@ -15,6 +15,7 @@ namespace JarvisBot.Storage.Extensions
             services.AddScoped<DatabaseInitializer>(); 
             services.AddScoped<IWatchTaskRepository, WatchTaskRepository>();
             services.AddScoped<IMonitoringResultRepository, MonitoringResultRepository>();
+            services.AddScoped<ILunchMenuRepository, LunchMenuRepository>();
 
             return services;
         }

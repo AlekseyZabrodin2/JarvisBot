@@ -30,5 +30,10 @@ namespace JarvisBot.NotificationService
 
             await _botClient.SendMessage(_settings.AdminChatId, message, cancellationToken: cancellationToken);
         }
+
+        public async Task NotifyAdminAsync(string message, CancellationToken cancellationToken = default)
+        {
+            await _botClient.SendMessage(_settings.AdminChatId, message, cancellationToken: cancellationToken);
+        }
     }
 }
