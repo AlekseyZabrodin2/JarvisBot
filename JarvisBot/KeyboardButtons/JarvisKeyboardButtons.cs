@@ -1,11 +1,17 @@
 ﻿using JarvisBot.Core.Models;
+using JarvisBot.Engine.Lunch;
+using System;
 using System.Collections.Generic;
+using System.Linq;
 using Telegram.Bot.Types.ReplyMarkups;
 
 namespace JarvisBot.KeyboardButtons
 {
     public class JarvisKeyboardButtons
     {
+        public const string LunchMenuCallbackPrefix = "lunchmenu:";
+        public const string LunchPickComplexCallbackPrefix = "lunchpick:";
+        public const string LunchConfirmOrderCallbackPrefix = "lunchorder:";
 
 
         public ReplyMarkup GetMenuButtons()
@@ -200,6 +206,85 @@ namespace JarvisBot.KeyboardButtons
             }
 
             return new InlineKeyboardMarkup(buttons);
+        }        
+
+        public InlineKeyboardMarkup GetLunchMenuDateButtons(IReadOnlyList<DateOnly> dates,
+            IReadOnlyDictionary<DateOnly, int>? orderedComplexes = null)
+        {
+            return new InlineKeyboardMarkup(BuildLunchDateRows(dates, orderedComplexes));
+        }
+
+        public InlineKeyboardMarkup GetLunchDayActionButtons(LunchMenuDay menu, IReadOnlyList<DateOnly> dates,
+            IReadOnlyDictionary<DateOnly, int>? orderedComplexes = null)
+        {
+            var rows = new List<InlineKeyboardButton[]>();
+
+            if (menu.OrdersAccepted && menu.Complexes.Count > 0)
+            {
+                var complexRow = menu.Complexes
+                    .Select(complex => InlineKeyboardButton.WithCallbackData(
+                        $"Комплекс {complex.Number}",
+                        $"{LunchPickComplexCallbackPrefix}{menu.Date:yyyy-MM-dd}:{complex.Number}"))
+                    .ToArray();
+
+                for (var index = 0; index < complexRow.Length; index += 3)
+                {
+                    rows.Add(complexRow.Skip(index).Take(3).ToArray());
+                }
+            }
+
+            rows.AddRange(BuildLunchDateRows(dates, orderedComplexes));
+            return new InlineKeyboardMarkup(rows);
+        }
+
+        public InlineKeyboardMarkup GetLunchOrderConfirmButtons(DateOnly date, int complexNumber)
+        {
+            return new InlineKeyboardMarkup(new[]
+            {
+                new[]
+                {
+                    InlineKeyboardButton.WithCallbackData(
+                        "✅ Заказать",
+                        $"{LunchConfirmOrderCallbackPrefix}{date:yyyy-MM-dd}:{complexNumber}"),
+                    InlineKeyboardButton.WithCallbackData(
+                        "⬅️ Назад",
+                        $"{LunchMenuCallbackPrefix}{date:yyyy-MM-dd}")
+                }
+            });
+        }
+
+        private static List<InlineKeyboardButton[]> BuildLunchDateRows(IReadOnlyList<DateOnly> dates,
+            IReadOnlyDictionary<DateOnly, int>? orderedComplexes)
+        {
+            var buttons = new List<InlineKeyboardButton[]>();
+            for (var index = 0; index < dates.Count; index += 2)
+            {
+                var firstDate = dates[index];
+                int? firstOrdered = orderedComplexes != null && orderedComplexes.TryGetValue(firstDate, out var firstComplex)
+                    ? firstComplex
+                    : null;
+
+                var row = new List<InlineKeyboardButton>
+                {
+                    InlineKeyboardButton.WithCallbackData(LunchMenuMessageFormatter.FormatDateButton(firstDate, firstOrdered),
+                        $"{LunchMenuCallbackPrefix}{firstDate:yyyy-MM-dd}")
+                };
+
+                if (index + 1 < dates.Count)
+                {
+                    var secondDate = dates[index + 1];
+                    int? secondOrdered = orderedComplexes != null && orderedComplexes.TryGetValue(secondDate, out var secondComplex)
+                        ? secondComplex
+                        : null;
+
+                    row.Add(InlineKeyboardButton.WithCallbackData(LunchMenuMessageFormatter.FormatDateButton(secondDate, secondOrdered),
+                        $"{LunchMenuCallbackPrefix}{secondDate:yyyy-MM-dd}"));
+                }
+
+                buttons.Add(row.ToArray());
+            }
+
+            return buttons;
         }
     }
 }
