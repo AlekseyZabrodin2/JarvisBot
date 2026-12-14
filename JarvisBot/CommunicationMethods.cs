@@ -1,8 +1,11 @@
-﻿using Grpc.Net.Client;
+﻿using DeskAssistant.Core.Extensions;
+using Grpc.Net.Client;
+using GrpcService;
 using JarvisBot.Background;
 using JarvisBot.Core.Enums;
 using JarvisBot.Core.Interfaces;
 using JarvisBot.Core.Models;
+using JarvisBot.Engine.Lunch;
 using JarvisBot.Engine.Monitoring;
 using JarvisBot.Exchange.AlfaBankInSyncRates;
 using JarvisBot.KeyboardButtons;
@@ -15,8 +18,10 @@ using NLog;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using System.Text;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Timers;
@@ -41,10 +46,13 @@ namespace JarvisBot
         private CancellationTokenSource _cancellationToken;
         private TimerManager _timerManager = new();
         private TelegramService.TelegramServiceClient _grpcClient;
+        private TaskService.TaskServiceClient? _taskGrpcClient;
+        private readonly EnumExtensions _enumExtensions = new();
         private GrpcConnectingSettings _grpcConnectingSettings;
         private bool _messageInProcess;
         IServiceProvider _serviceProvider; 
         private readonly Dictionary<long, MonitoringCreationState> _monitoringCreationStates = new();
+        private readonly CafeLunchMenuService _cafeLunchMenuService;
 
 
         public CommunicationMethods(JarvisClientSettings clientSettings, ExchangeRateLoder exchangeRateLoder, 
@@ -57,6 +65,7 @@ namespace JarvisBot
             _adminChatId = new(_clientSettings.AdminChatId);
 
             StartGrpcClient(serviceProvider);
+            _cafeLunchMenuService = serviceProvider.GetRequiredService<CafeLunchMenuService>();
         }
 
 
@@ -69,7 +78,9 @@ namespace JarvisBot
 
             if (_grpcConnectingSettings != null)
             {
-                _grpcClient = new TelegramService.TelegramServiceClient(GrpcChannel.ForAddress(_grpcConnectingSettings.GrpcChannel));
+                var channel = GrpcChannel.ForAddress(_grpcConnectingSettings.GrpcChannel);
+                _grpcClient = new TelegramService.TelegramServiceClient(channel);
+                _taskGrpcClient = new TaskService.TaskServiceClient(channel);
                 _logger.Info($"gRPC client started with - [{_grpcConnectingSettings.GrpcChannel}] address");
             }
             else
@@ -137,6 +148,9 @@ namespace JarvisBot
         {
             await HandleStartAnyDeskAsync(botClient, query);
             await HandleRebootPCAsync(botClient, query);
+            await HandleLunchMenuDateCallbackAsync(botClient, query, cancellationToken);
+            await HandleLunchPickComplexCallbackAsync(botClient, query, cancellationToken);
+            await HandleLunchConfirmOrderCallbackAsync(botClient, query, cancellationToken);
 
             await HandleMonitorStopCallbackQueryAsync(botClient, query, cancellationToken); 
             await HandleMonitorStartCallbackQueryAsync(botClient, query);
@@ -189,18 +203,21 @@ namespace JarvisBot
 
         public async Task HandleMenuAsync(ITelegramBotClient botClient, Message message)
         {
+            if (IsLunchMenuCommand(message.Text))
+                return;
+
             if (message.Text.Contains("Меню", StringComparison.CurrentCultureIgnoreCase) ||
                 message.Text.Contains("Menu", StringComparison.CurrentCultureIgnoreCase))
             {
                 if (message.Text.Contains("Меню", StringComparison.CurrentCultureIgnoreCase) ||
                     message.Text.Contains("Menu", StringComparison.CurrentCultureIgnoreCase) && message.Chat.Id == _adminChatId)
                 {
-                    _botMessage = await botClient.SendMessage(message.Chat.Id, text: "Choose",
+                    _botMessage = await botClient.SendMessage(message.Chat.Id, text: "Вы в МЕНЮ",
                         replyMarkup: _keyboardButtons.GetAdminMenuButtons());
                 }
                 else
                 {
-                    _botMessage = await botClient.SendMessage(message.Chat.Id, text: "Choose",
+                    _botMessage = await botClient.SendMessage(message.Chat.Id, text: "Вы в МЕНЮ",
                         replyMarkup: _keyboardButtons.GetMenuButtons());
                 }
             }
@@ -613,19 +630,333 @@ namespace JarvisBot
 
         public async Task HandleGetMenuFromBalukAsync(ITelegramBotClient botClient, Message message)
         {
-            if (message.Text == "🍔 Меню - Балука")
+            if (!IsLunchMenuCommand(message.Text))
+                return;
+
+            await botClient.SendMessage(message.Chat.Id, "Смотрю меню...");
+
+            try
             {
-                //var emptyRequest = new TelegramEmptyRequest();
-                //var tasks = await _grpcClient.TelegramGetTasksForTodayAsync(emptyRequest);
+                var dates = await _cafeLunchMenuService.GetAvailableDatesAsync();
+                if (dates.Count == 0)
+                {
+                    _botMessage = await botClient.SendMessage(
+                        message.Chat.Id,
+                        "Сейчас на сайте нет доступного меню.",
+                        replyMarkup: _keyboardButtons.GetTasksMenuButtons());
+                    return;
+                }
 
-                //foreach (var telagramMessage in tasks.Messages)
-                //{
-                //    _botMessage = await botClient.SendMessage(message.Chat.Id, telagramMessage,
-                //    parseMode: ParseMode.Markdown);
-                //}
-
-                _botMessage = await botClient.SendMessage(message.Chat.Id, "Функция под вопросом.\nСэр !");
+                var ordered = await GetOrderedComplexesAsync();
+                _botMessage = await botClient.SendMessage(
+                    message.Chat.Id,
+                    "Выберите дату",
+                    replyMarkup: _keyboardButtons.GetLunchMenuDateButtons(dates, ordered));
             }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Не удалось получить меню кафе");
+                _botMessage = await botClient.SendMessage(
+                    message.Chat.Id,
+                    "Не удалось получить меню. Попробуйте позже.",
+                    replyMarkup: _keyboardButtons.GetTasksMenuButtons());
+            }
+        }
+
+        private async Task HandleLunchMenuDateCallbackAsync(
+            ITelegramBotClient botClient,
+            CallbackQuery query,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(query.Data) ||
+                !query.Data.StartsWith(JarvisKeyboardButtons.LunchMenuCallbackPrefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            await botClient.AnswerCallbackQuery(query.Id, cancellationToken: cancellationToken);
+
+            var chatId = query.Message?.Chat.Id;
+            if (chatId == null)
+                return;
+
+            var dateText = query.Data[JarvisKeyboardButtons.LunchMenuCallbackPrefix.Length..];
+            if (!DateOnly.TryParseExact(dateText, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+            {
+                _botMessage = await botClient.SendMessage(chatId.Value, "Не удалось определить выбранную дату.");
+                return;
+            }
+
+            try
+            {
+                var menu = await _cafeLunchMenuService.GetMenuAsync(date, cancellationToken);
+                var dates = menu.AvailableDates.Count > 0
+                    ? menu.AvailableDates
+                    : await _cafeLunchMenuService.GetAvailableDatesAsync(cancellationToken);
+                var ordered = await GetOrderedComplexesAsync(cancellationToken);
+
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    LunchMenuMessageFormatter.Format(menu),
+                    parseMode: ParseMode.Html,
+                    replyMarkup: dates.Count == 0
+                        ? _keyboardButtons.GetTasksMenuButtons()
+                        : _keyboardButtons.GetLunchDayActionButtons(menu, dates, ordered));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Не удалось получить меню кафе на выбранную дату");
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    "Не удалось получить меню. Попробуйте позже.");
+            }
+        }
+
+        private async Task HandleLunchPickComplexCallbackAsync(
+            ITelegramBotClient botClient,
+            CallbackQuery query,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(query.Data) ||
+                !query.Data.StartsWith(JarvisKeyboardButtons.LunchPickComplexCallbackPrefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            await botClient.AnswerCallbackQuery(query.Id, cancellationToken: cancellationToken);
+
+            var chatId = query.Message?.Chat.Id;
+            if (chatId == null)
+                return;
+
+            if (!TryParseLunchSelection(
+                    query.Data[JarvisKeyboardButtons.LunchPickComplexCallbackPrefix.Length..],
+                    out var date,
+                    out var complexNumber))
+            {
+                _botMessage = await botClient.SendMessage(chatId.Value, "Не удалось определить дату и комплекс.");
+                return;
+            }
+
+            try
+            {
+                var menu = await _cafeLunchMenuService.GetMenuAsync(date, cancellationToken);
+                var complex = menu.Complexes.FirstOrDefault(item => item.Number == complexNumber);
+                if (!menu.OrdersAccepted || complex == null)
+                {
+                    _botMessage = await botClient.SendMessage(
+                        chatId.Value,
+                        $"Комплекс {complexNumber} на {date:dd.MM.yyyy} сейчас недоступен.");
+                    return;
+                }
+
+                var ordered = await GetOrderedComplexesAsync(cancellationToken);
+                int? existing = ordered.TryGetValue(date, out var existingComplex) ? existingComplex : null;
+
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    LunchMenuMessageFormatter.FormatOrderConfirmation(menu, complex, existing),
+                    parseMode: ParseMode.Html,
+                    replyMarkup: _keyboardButtons.GetLunchOrderConfirmButtons(date, complexNumber));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Не удалось подготовить подтверждение заказа обеда");
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    "Не удалось загрузить данные комплекса. Попробуйте позже.");
+            }
+        }
+
+        private async Task HandleLunchConfirmOrderCallbackAsync(
+            ITelegramBotClient botClient,
+            CallbackQuery query,
+            CancellationToken cancellationToken)
+        {
+            if (string.IsNullOrWhiteSpace(query.Data) ||
+                !query.Data.StartsWith(JarvisKeyboardButtons.LunchConfirmOrderCallbackPrefix, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            await botClient.AnswerCallbackQuery(query.Id, cancellationToken: cancellationToken);
+
+            var chatId = query.Message?.Chat.Id;
+            if (chatId == null)
+                return;
+
+            if (_adminChatId.Identifier.HasValue && chatId.Value != _adminChatId.Identifier.Value)
+            {
+                _botMessage = await botClient.SendMessage(chatId.Value, "Заказ обедов доступен только владельцу бота.");
+                return;
+            }
+
+            if (!TryParseLunchSelection(
+                    query.Data[JarvisKeyboardButtons.LunchConfirmOrderCallbackPrefix.Length..],
+                    out var date,
+                    out var complexNumber))
+            {
+                _botMessage = await botClient.SendMessage(chatId.Value, "Не удалось определить дату и комплекс.");
+                return;
+            }
+
+            await botClient.SendMessage(chatId.Value, $"Оформляю заказ (комплекс {complexNumber} на {date:dd.MM.yyyy})...");
+
+            try
+            {
+                var result = await _cafeLunchMenuService.OrderComplexAsync(date, complexNumber, cancellationToken);
+                if (!result.Success)
+                {
+                    _botMessage = await botClient.SendMessage(
+                        chatId.Value,
+                        string.IsNullOrWhiteSpace(result.ErrorMessage)
+                            ? "Не удалось оформить заказ."
+                            : result.ErrorMessage);
+                    return;
+                }
+
+                var taskCreated = await CreateLunchTaskAsync(result, cancellationToken);
+                var dates = await _cafeLunchMenuService.GetAvailableDatesAsync(cancellationToken);
+                var ordered = await GetOrderedComplexesAsync(cancellationToken);
+
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    LunchMenuMessageFormatter.FormatOrderSuccess(result, taskCreated),
+                    parseMode: ParseMode.Html,
+                    replyMarkup: dates.Count == 0
+                        ? _keyboardButtons.GetTasksMenuButtons()
+                        : _keyboardButtons.GetLunchMenuDateButtons(dates, ordered));
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Ошибка оформления заказа обеда");
+                _botMessage = await botClient.SendMessage(
+                    chatId.Value,
+                    "Не удалось оформить заказ на сайте. Попробуйте позже.");
+            }
+        }
+
+        private static bool TryParseLunchSelection(string payload, out DateOnly date, out int complexNumber)
+        {
+            date = default;
+            complexNumber = 0;
+
+            var parts = payload.Split(':', StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length != 2)
+                return false;
+
+            return DateOnly.TryParseExact(parts[0], "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out date) &&
+                   int.TryParse(parts[1], NumberStyles.Integer, CultureInfo.InvariantCulture, out complexNumber) &&
+                   complexNumber > 0;
+        }
+
+        private async Task<IReadOnlyDictionary<DateOnly, int>> GetOrderedComplexesAsync(
+            CancellationToken cancellationToken = default)
+        {
+            var result = new Dictionary<DateOnly, int>();
+
+            if (_taskGrpcClient == null)
+                return result;
+
+            try
+            {
+                var response = await _taskGrpcClient.GetAllTasksAsync(new EmptyRequest(), cancellationToken: cancellationToken);
+                foreach (var task in response.Tasks)
+                {
+                    var isLunch =
+                        string.Equals(task.Category, "Обеды", StringComparison.OrdinalIgnoreCase) ||
+                        string.Equals(task.Name, "Заказ обеда", StringComparison.OrdinalIgnoreCase) ||
+                        (task.Category?.Contains("Обед", StringComparison.OrdinalIgnoreCase) ?? false);
+
+                    if (!isLunch || string.IsNullOrWhiteSpace(task.DueDate))
+                        continue;
+
+                    if (!DateOnly.TryParseExact(task.DueDate, "dd.MM.yyyy", CultureInfo.InvariantCulture, DateTimeStyles.None, out var dueDate) &&
+                        !DateOnly.TryParse(task.DueDate, CultureInfo.GetCultureInfo("ru-RU"), DateTimeStyles.None, out dueDate))
+                    {
+                        continue;
+                    }
+
+                    if (result.ContainsKey(dueDate))
+                        continue;
+
+                    var match = Regex.Match(task.Description ?? string.Empty, @"Комплекс\s*(\d+)", RegexOptions.IgnoreCase);
+                    var complexNumber = match.Success && int.TryParse(match.Groups[1].Value, out var parsed)
+                        ? parsed
+                        : 0;
+
+                    result[dueDate] = complexNumber;
+                }
+            }
+            catch (Exception ex)
+            {
+                _logger.Warn(ex, "Не удалось получить список задач обедов из DeskAssistant gRPC");
+            }
+
+            return result;
+        }
+
+        private async Task<bool> CreateLunchTaskAsync(
+            LunchOrderResult result,
+            CancellationToken cancellationToken = default)
+        {
+            if (_taskGrpcClient == null)
+                return false;
+
+            try
+            {
+                var taskList = await _taskGrpcClient.GetAllTasksAsync(new EmptyRequest(), cancellationToken: cancellationToken);
+                var taskId = $"{taskList.Tasks.Count}-Tasks_{DateTime.Now:ddMMyyyyHHmmssfff}";
+                var header = $"Комплекс {result.ComplexNumber}";
+                var description = result.Dishes.Count > 0
+                    ? $"{header}\n{string.Join("\n", result.Dishes.Select(dish => $"• {dish}"))}"
+                    : header;
+
+                var request = new TaskItem
+                {
+                    Id = taskId,
+                    Name = "Заказ обеда",
+                    Description = description,
+                    CreatedDate = DateTime.Now.ToString(),
+                    DueDate = result.Date.ToString("dd.MM.yyyy"),
+                    ReminderTime = TimeSpan.Zero.ToString(),
+                    Priority = _enumExtensions.PrioritiesLevelToString(PrioritiesLevelEnum.Средний),
+                    Category = "Обеды",
+                    IsCompleted = false.ToString(),
+                    Status = _enumExtensions.StatusToString(TaskStatusEnum.Pending),
+                    Tags = "#общие",
+                    RecurrencePattern = "None"
+                };
+
+                var response = await _taskGrpcClient.CreateTaskAsync(request, cancellationToken: cancellationToken);
+                return response.Success;
+            }
+            catch (Exception ex)
+            {
+                _logger.Error(ex, "Не удалось создать задачу обеда в DeskAssistant gRPC");
+                return false;
+            }
+        }
+
+        private static bool IsLunchMenuCommand(string? text)
+        {
+            if (string.IsNullOrWhiteSpace(text))
+                return false;
+
+            if (text == "🍔 Меню - Балука")
+                return true;
+
+            var command = text.Trim();
+            if (command.StartsWith('/'))
+                command = command[1..];
+
+            var mentionIndex = command.IndexOf('@');
+            if (mentionIndex >= 0)
+                command = command[..mentionIndex];
+
+            command = command.Trim();
+            return command.Equals("меню", StringComparison.OrdinalIgnoreCase) ||
+                   command.Equals("menu", StringComparison.OrdinalIgnoreCase);
         }
 
         public async Task HandleChooseTasksButtonAsync(ITelegramBotClient botClient, Message message)
