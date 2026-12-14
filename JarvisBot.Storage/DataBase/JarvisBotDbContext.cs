@@ -15,6 +15,8 @@ namespace JarvisBot.Storage.DataBase
 
         public DbSet<MonitoringResult> MonitoringResults => Set<MonitoringResult>();
 
+        public DbSet<LunchMenuDayRecord> LunchMenuDays => Set<LunchMenuDayRecord>();
+
 
         protected override void OnModelCreating(ModelBuilder modelBuilder)
         {
@@ -40,6 +42,16 @@ namespace JarvisBot.Storage.DataBase
                 entity.Property(x => x.ConditionMet).IsRequired();
                 entity.Property(x => x.Value).HasMaxLength(4000);
                 entity.Property(x => x.Error).HasMaxLength(4000);
+            });
+
+            modelBuilder.Entity<LunchMenuDayRecord>(entity =>
+            {
+                entity.HasKey(x => x.Date);
+                entity.Property(x => x.OrdersAccepted).IsRequired();
+                entity.Property(x => x.ComplexesJson).IsRequired();
+                entity.Property(x => x.ContentHash).IsRequired().HasMaxLength(64);
+                entity.Property(x => x.UpdatedAt).IsRequired();
+                entity.Property(x => x.LastCheckedAt).IsRequired();
             });
         }
     }
