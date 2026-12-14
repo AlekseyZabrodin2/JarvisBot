@@ -1,7 +1,9 @@
 ﻿using System.Globalization;
 using System.Text.RegularExpressions;
+using JarvisBot.Core.Interfaces;
 using JarvisBot.Core.Models;
 using JarvisBot.Engine.Playwright;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Options;
 using Microsoft.Playwright;
 using NLog;
@@ -14,14 +16,22 @@ namespace JarvisBot.Engine.Lunch
         private static readonly ILogger Logger = LogManager.GetCurrentClassLogger();
         private readonly PlaywrightBrowser _browser;
         private readonly CafeLunchSettings _settings;
+        private readonly IServiceScopeFactory _scopeFactory;
+        private readonly INotificationService _notificationService;
         private readonly SemaphoreSlim _gate = new(1, 1);
         private LunchMenuWeek? _cachedWeek;
         private DateTime _cachedAt;
 
-        public CafeLunchMenuService(PlaywrightBrowser browser, IOptions<CafeLunchSettings> options)
+        public CafeLunchMenuService(
+            PlaywrightBrowser browser,
+            IOptions<CafeLunchSettings> options,
+            IServiceScopeFactory scopeFactory,
+            INotificationService notificationService)
         {
             _browser = browser;
             _settings = options.Value;
+            _scopeFactory = scopeFactory;
+            _notificationService = notificationService;
         }
 
         public static DateOnly GetLunchMenuDate(DateTime now)
@@ -68,7 +78,8 @@ namespace JarvisBot.Engine.Lunch
             {
                 var week = _cachedWeek != null && DateTime.Now - _cachedAt < CacheTtl
                     ? _cachedWeek
-                    : await ScrapeWeekAsync(cancellationToken);
+                    : await TryLoadWeekFromDbAsync(cancellationToken)
+                        ?? await SyncWeekMenuCoreAsync(notifyOnChanges: false, cancellationToken);
 
                 _cachedWeek = week;
                 _cachedAt = DateTime.Now;
@@ -231,26 +242,190 @@ namespace JarvisBot.Engine.Lunch
             }
         }
 
-        private async Task<LunchMenuWeek> GetWeekAsync(CancellationToken cancellationToken)
+        public async Task<LunchMenuWeek> SyncWeekMenuAsync(
+            bool notifyOnChanges = true,
+            CancellationToken cancellationToken = default)
         {
             await _gate.WaitAsync(cancellationToken);
             try
             {
-                if (_cachedWeek != null && DateTime.Now - _cachedAt < CacheTtl)
-                {
-                    Logger.Info("Lunch week menu returned from cache");
-                    return _cachedWeek;
-                }
-
-                var week = await ScrapeWeekAsync(cancellationToken);
-                _cachedWeek = week;
-                _cachedAt = DateTime.Now;
-                return week;
+                return await SyncWeekMenuCoreAsync(notifyOnChanges, cancellationToken);
             }
             finally
             {
                 _gate.Release();
             }
+        }
+
+        private async Task<LunchMenuWeek> GetWeekAsync(CancellationToken cancellationToken)
+        {
+            var dbWeek = await TryLoadWeekFromDbAsync(cancellationToken);
+            if (dbWeek != null)
+            {
+                Logger.Info("Lunch week menu returned from database ({Count} dates)", dbWeek.AvailableDates.Count);
+                return dbWeek;
+            }
+
+            await _gate.WaitAsync(cancellationToken);
+            try
+            {
+                dbWeek = await TryLoadWeekFromDbAsync(cancellationToken);
+                if (dbWeek != null)
+                    return dbWeek;
+
+                return await SyncWeekMenuCoreAsync(notifyOnChanges: false, cancellationToken);
+            }
+            finally
+            {
+                _gate.Release();
+            }
+        }
+
+        private async Task<LunchMenuWeek?> TryLoadWeekFromDbAsync(CancellationToken cancellationToken)
+        {
+            var today = DateOnly.FromDateTime(DateTime.Today);
+            using var scope = _scopeFactory.CreateScope();
+            var repository = scope.ServiceProvider.GetRequiredService<ILunchMenuRepository>();
+            var records = await repository.GetUpcomingDaysAsync(today, cancellationToken);
+            if (records.Count == 0)
+                return null;
+
+            var availableDates = records
+                .Where(r => r.OrdersAccepted)
+                .Select(r => r.Date)
+                .OrderBy(d => d)
+                .ToList();
+
+            var days = new Dictionary<DateOnly, LunchMenuDay>();
+            foreach (var record in records)
+            {
+                days[record.Date] = new LunchMenuDay
+                {
+                    Date = record.Date,
+                    Found = true,
+                    OrdersAccepted = record.OrdersAccepted,
+                    AvailableDates = availableDates,
+                    Complexes = LunchMenuDiffHelper.DeserializeComplexes(record.ComplexesJson)
+                };
+            }
+
+            return new LunchMenuWeek
+            {
+                AvailableDates = availableDates,
+                Days = days
+            };
+        }
+
+        private async Task<LunchMenuWeek> SyncWeekMenuCoreAsync(
+            bool notifyOnChanges,
+            CancellationToken cancellationToken)
+        {
+            var week = await ScrapeWeekAsync(cancellationToken);
+            var nowUtc = DateTime.UtcNow;
+            var nowLocal = DateTime.Now;
+            var today = DateOnly.FromDateTime(nowLocal);
+
+            string? notificationMessage = null;
+
+            using (var scope = _scopeFactory.CreateScope())
+            {
+                var repository = scope.ServiceProvider.GetRequiredService<ILunchMenuRepository>();
+                var hadAnyRecords = await repository.HasAnyAsync(cancellationToken);
+                var existingRecords = await repository.GetUpcomingDaysAsync(today, cancellationToken);
+                var existingByDate = existingRecords.ToDictionary(r => r.Date);
+
+                var previousDays = existingRecords.ToDictionary(
+                    r => r.Date,
+                    r => new LunchMenuDay
+                    {
+                        Date = r.Date,
+                        Found = true,
+                        OrdersAccepted = r.OrdersAccepted,
+                        Complexes = LunchMenuDiffHelper.DeserializeComplexes(r.ComplexesJson)
+                    });
+
+                var toUpsert = new List<LunchMenuDayRecord>();
+                var unchangedDates = new List<DateOnly>();
+
+                foreach (var (date, day) in week.Days)
+                {
+                    var hash = LunchMenuDiffHelper.ComputeDayHash(day);
+                    if (existingByDate.TryGetValue(date, out var existing) &&
+                        string.Equals(existing.ContentHash, hash, StringComparison.Ordinal))
+                    {
+                        unchangedDates.Add(date);
+                    }
+                    else
+                    {
+                        toUpsert.Add(new LunchMenuDayRecord
+                        {
+                            Date = date,
+                            OrdersAccepted = day.OrdersAccepted,
+                            ComplexesJson = LunchMenuDiffHelper.SerializeComplexes(day.Complexes),
+                            ContentHash = hash,
+                            UpdatedAt = nowUtc,
+                            LastCheckedAt = nowUtc
+                        });
+                    }
+                }
+
+                foreach (var existing in existingRecords)
+                {
+                    if (!week.Days.ContainsKey(existing.Date) && existing.OrdersAccepted)
+                    {
+                        var closedDay = new LunchMenuDay
+                        {
+                            Date = existing.Date,
+                            Found = false,
+                            OrdersAccepted = false,
+                            Complexes = Array.Empty<LunchMenuComplex>()
+                        };
+
+                        toUpsert.Add(new LunchMenuDayRecord
+                        {
+                            Date = existing.Date,
+                            OrdersAccepted = false,
+                            ComplexesJson = "[]",
+                            ContentHash = LunchMenuDiffHelper.ComputeDayHash(closedDay),
+                            UpdatedAt = nowUtc,
+                            LastCheckedAt = nowUtc
+                        });
+                    }
+                }
+
+                await repository.UpsertDaysAsync(toUpsert, cancellationToken);
+                await repository.UpdateLastCheckedAsync(unchangedDates, nowUtc, cancellationToken);
+
+                Logger.Info("Lunch menu synced to DB: {Upserted} updated, {Unchanged} unchanged",
+                    toUpsert.Count, unchangedDates.Count);
+
+                if (notifyOnChanges && hadAnyRecords && toUpsert.Count > 0)
+                {
+                    notificationMessage = LunchMenuDiffHelper.BuildChangeNotification(
+                        previousDays,
+                        week.Days,
+                        today,
+                        nowLocal);
+                }
+            }
+
+            _cachedWeek = week;
+            _cachedAt = nowLocal;
+
+            if (!string.IsNullOrWhiteSpace(notificationMessage))
+            {
+                try
+                {
+                    await _notificationService.NotifyAdminAsync(notificationMessage, cancellationToken);
+                    Logger.Info("Sent lunch menu change notification to admin chat");
+                }
+                catch (Exception ex)
+                {
+                    Logger.Error(ex, "Failed to send lunch menu change notification");
+                }
+            }
+
+            return week;
         }
 
         private async Task<LunchMenuWeek> ScrapeWeekAsync(CancellationToken cancellationToken)
